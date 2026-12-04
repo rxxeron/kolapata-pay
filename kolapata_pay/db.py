@@ -50,14 +50,27 @@ class LedgerStore:
         )
         self.sqlite_path = Path(os.environ.get("KOLAPATA_SQLITE_PATH", "data/kolapata_ledger.db"))
         self._lock = threading.Lock()
+        self._cached_pg_conn: Any = None
         self._init_schema()
 
     def _pg_connect(self) -> Any:
+        if self._cached_pg_conn is not None and getattr(self._cached_pg_conn, "closed", 1) == 0:
+            try:
+                with self._cached_pg_conn.cursor() as cur:
+                    cur.execute("SELECT 1")
+                return self._cached_pg_conn
+            except Exception:
+                try:
+                    self._cached_pg_conn.close()
+                except Exception:
+                    pass
+                self._cached_pg_conn = None
         url = self.database_url
         if "neon.tech" in url and "sslmode=" not in url:
             sep = "&" if "?" in url else "?"
             url = f"{url}{sep}sslmode=require"
-        return psycopg2.connect(url, connect_timeout=10)
+        self._cached_pg_conn = psycopg2.connect(url, connect_timeout=10)
+        return self._cached_pg_conn
 
     def _sqlite_connect(self) -> sqlite3.Connection:
         self.sqlite_path.parent.mkdir(parents=True, exist_ok=True)
