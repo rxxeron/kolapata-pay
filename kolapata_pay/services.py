@@ -321,10 +321,19 @@ async def kyc_verify(request: Request) -> JSONResponse:
     sender = str(body.get("sender", ""))
     profile: Dict[str, Any] = {"verified": True, "risk_score": 0.04, "tier": "TIER_2_FULL", "aml_status": "CLEAR"}
     if rt.kyc_store is not None and sender:
-        try:
-            profile = await asyncio.to_thread(rt.kyc_store.verify_account, sender)
-        except Exception:
-            pass
+        cache = getattr(rt, "_kyc_cache", None)
+        if cache is None:
+            cache = {}
+            setattr(rt, "_kyc_cache", cache)
+        cached = cache.get(sender)
+        if cached and cached[1] > time.time():
+            profile = cached[0]
+        else:
+            try:
+                profile = await asyncio.to_thread(rt.kyc_store.verify_account, sender)
+                cache[sender] = (profile, time.time() + 30.0)
+            except Exception:
+                pass
     ms = max(3.0, random.gauss(rt.latency_ms, 2.0))
     await asyncio.sleep(ms / 1000.0)
     elapsed = (time.perf_counter() - t0) * 1000.0
