@@ -1,0 +1,10 @@
+# 1-Click Free Cloud Deployment on Render.com (Blueprint)
+services:
+  - type: web
+    name: kolapata-pay-mesh
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: KOLAPATA_OTLP_ENDPOINT
+        value: http://localhost:4318
