@@ -176,7 +176,7 @@ class ServiceRuntime:
 
     async def start(self) -> None:
         self.emitter.start()
-        self.client = httpx.AsyncClient(timeout=4.0)
+        self.client = httpx.AsyncClient(timeout=12.0)
         if self.role == "gateway-edge":
             self._traffic_task = asyncio.create_task(self._gateway_traffic_loop())
         if self.role == "settlement-service" and self.settlement_store is not None:
@@ -771,18 +771,22 @@ async def payments_api_pay(req: PaymentRequest, request: Request) -> JSONRespons
 # ---------------------------------------------------------------------------
 # 7. GATEWAY-EDGE (:9100) — Public Payment API + Distributed Cluster Control
 # ---------------------------------------------------------------------------
-async def _gateway_forward_payment(req: PaymentRequest) -> Dict[str, Any]:
+async def _gateway_forward_payment(req: PaymentRequest, idempotency_key: str = "") -> Dict[str, Any]:
     trace_id = new_trace_id()
     span_id = new_span_id()
     t0_ns = time.time_ns()
     t0 = time.perf_counter()
     assert rt.client is not None
 
+    fwd_headers = {"x-trace-id": trace_id, "x-parent-span-id": span_id}
+    if idempotency_key:
+        fwd_headers["x-idempotency-key"] = idempotency_key
+
     try:
         r = await rt.client.post(
             f"{SERVICE_URLS['payments-api']}/pay",
             json=req.model_dump(),
-            headers={"x-trace-id": trace_id, "x-parent-span-id": span_id},
+            headers=fwd_headers,
         )
         data = r.json()
         status_code = r.status_code
@@ -833,10 +837,11 @@ async def _gateway_forward_payment(req: PaymentRequest) -> Dict[str, Any]:
 
 
 @app.post("/api/v1/payments")
-async def gateway_payment(req: PaymentRequest) -> JSONResponse:
+async def gateway_payment(req: PaymentRequest, request: Request) -> JSONResponse:
     req.synthetic = False
-    tx = await _gateway_forward_payment(req)
-    return JSONResponse(status_code=int(tx["status_code"]), content=tx)
+    idem_key = (request.headers.get("x-idempotency-key") or "").strip()
+    tx = await _gateway_forward_payment(req, idempotency_key=idem_key)
+    return JSONResponse(status_code=int(tx.get("status_code", 200 if "tx_id" in tx else 409)), content=tx)
 
 
 @app.get("/mesh/state")
