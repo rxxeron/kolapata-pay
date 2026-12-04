@@ -428,7 +428,7 @@ async def ledger_transfer(request: Request) -> JSONResponse:
     body = await request.json()
 
     # Canary or fault failure injection
-    if rt.fail_rate > 0 and random.random() < rt.fail_rate:
+    if rt.fail_rate > 0 and secrets.SystemRandom().random() < rt.fail_rate:
         await asyncio.sleep(0.012)
         elapsed = (time.perf_counter() - t0) * 1000.0
         rt.record(elapsed, True)
