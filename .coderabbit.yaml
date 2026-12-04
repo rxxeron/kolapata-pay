@@ -1,0 +1,27 @@
+language: en-US
+early_access: false
+reviews:
+  profile: assertive
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: false
+  auto_review:
+    enabled: true
+    drafts: false
+  path_instructions:
+    - path: "kolapata_pay/**"
+      instructions: >
+        Check distributed HTTP microservice boundaries, W3C trace propagation,
+        thread-safe PostgreSQL/Neon & SQLite transaction atomicity, zero hardcoded
+        credentials or secrets, proper error handling, and OTLP telemetry accuracy.
+    - path: "k8s/**"
+      instructions: >
+        Verify Kubernetes Deployment probes, Istio DestinationRule/VirtualService
+        correctness, HPA scaling thresholds, and secret references (never inline secrets).
+    - path: "nginx/**"
+      instructions: >
+        Verify upstream failover directives, passive health checks, and proxy headers.
+chat:
+  auto_reply: true
