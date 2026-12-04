@@ -353,7 +353,7 @@ async def fx_cache_get(currency: str, request: Request) -> JSONResponse:
     t0 = time.perf_counter()
     cur = currency.upper()
     cached = rt.fx_cache_store.get_rate(cur) if rt.fx_cache_store is not None else None
-    forced_miss = rt.fail_rate > 0 and secrets.SystemRandom().random() < rt.fail_rate
+    forced_miss = rt.fail_rate > 0 and (secrets.randbelow(1000) / 1000.0) < rt.fail_rate
     miss = cached is None or forced_miss
     if miss and not forced_miss and cur in FX_RATES_TO_BDT and rt.fx_cache_store is not None:
         # Warm cache on first lookup so subsequent reads hit Redis/TTL
@@ -428,7 +428,7 @@ async def ledger_transfer(request: Request) -> JSONResponse:
     body = await request.json()
 
     # Canary or fault failure injection
-    if rt.fail_rate > 0 and secrets.SystemRandom().random() < rt.fail_rate:
+    if rt.fail_rate > 0 and (secrets.randbelow(1000) / 1000.0) < rt.fail_rate:
         await asyncio.sleep(0.012)
         elapsed = (time.perf_counter() - t0) * 1000.0
         rt.record(elapsed, True)
