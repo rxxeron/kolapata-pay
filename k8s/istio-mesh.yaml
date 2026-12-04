@@ -11,7 +11,7 @@ spec:
   trafficPolicy:
     connectionPool:
       tcp:
-        maxConnections: 2
+        maxConnections: 200
       http:
         http1MaxPendingRequests: 1024
         maxRequestsPerConnection: 2
