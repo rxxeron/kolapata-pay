@@ -20,9 +20,9 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install dependencies
+      - name: Install hash-locked dependencies
         run: |
-          pip install --only-binary :all: -r requirements.txt pytest==8.3.4 ruff==0.8.4 pyyaml==6.0.2
+          pip install --only-binary :all: --require-hashes -r requirements-ci.lock
 
       - name: Ruff lint
         run: ruff check kolapata_pay tests
