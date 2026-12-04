@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-test:
+    name: Lint, Unit Tests & Container Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install hash-locked dependencies
+        run: |
+          pip install --only-binary :all: --require-hashes -r requirements-ci.lock
+
+      - name: Ruff lint
+        run: ruff check kolapata_pay tests
+
+      - name: Validate Kubernetes & Compose YAML
+        run: |
+          python -c "import glob, yaml; [list(yaml.safe_load_all(open(f, encoding='utf-8'))) for f in glob.glob('k8s/*.yaml') + ['docker-compose.yml', 'render.yaml']]; print('All YAML manifests valid!')"
+
+      - name: Run unit tests
+        run: python -m pytest -q

@@ -353,7 +353,7 @@ async def fx_cache_get(currency: str, request: Request) -> JSONResponse:
     t0 = time.perf_counter()
     cur = currency.upper()
     cached = rt.fx_cache_store.get_rate(cur) if rt.fx_cache_store is not None else None
-    forced_miss = rt.fail_rate > 0 and random.random() < rt.fail_rate
+    forced_miss = rt.fail_rate > 0 and secrets.SystemRandom().random() < rt.fail_rate
     miss = cached is None or forced_miss
     if miss and not forced_miss and cur in FX_RATES_TO_BDT and rt.fx_cache_store is not None:
         # Warm cache on first lookup so subsequent reads hit Redis/TTL
@@ -467,8 +467,13 @@ async def ledger_transfer(request: Request) -> JSONResponse:
         if rt.ledger_store is not None:
             try:
                 await asyncio.to_thread(rt.ledger_store.apply_double_entry_transfer, tx_id, sender, merchant, amt)
-            except Exception:
-                pass
+            except Exception as exc:
+                elapsed = (time.perf_counter() - t0) * 1000.0
+                rt.record(elapsed, True)
+                return JSONResponse(
+                    status_code=503,
+                    content={"committed": False, "error": f"ledger_persistence_failed: {exc}", "service": rt.role},
+                )
 
     elapsed = (time.perf_counter() - t0) * 1000.0
     rt.record(elapsed, False)
@@ -504,8 +509,13 @@ async def settlement_enqueue(request: Request) -> JSONResponse:
                 str(body.get("merchant", "")),
                 float(body.get("amount_bdt", 0.0)),
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            elapsed = (time.perf_counter() - t0) * 1000.0
+            rt.record(elapsed, True)
+            return JSONResponse(
+                status_code=503,
+                content={"queued": False, "error": f"settlement_enqueue_failed: {exc}", "service": rt.role},
+            )
     await asyncio.sleep(0.005)
     elapsed = (time.perf_counter() - t0) * 1000.0
     rt.record(elapsed, False)
@@ -538,6 +548,16 @@ async def payments_api_pay(req: PaymentRequest, request: Request) -> JSONRespons
     if idem_key and rt.payments_store is not None and not req.synthetic:
         existing = await asyncio.to_thread(rt.payments_store.get_by_idempotency_key, idem_key)
         if existing is not None:
+            if (
+                existing["sender"] != req.sender
+                or existing["merchant"] != req.merchant
+                or existing["currency"] != req.currency.upper()
+                or abs(float(existing["amount"]) - float(req.amount)) > 1e-6
+            ):
+                return JSONResponse(
+                    status_code=409,
+                    content={"error": "idempotency_key_payload_mismatch", "idempotency_key": idem_key},
+                )
             return JSONResponse(
                 status_code=int(existing["status_code"]),
                 content={
@@ -559,6 +579,26 @@ async def payments_api_pay(req: PaymentRequest, request: Request) -> JSONRespons
             )
 
     tx_id = f"KLP-{secrets.token_hex(4).upper()}"
+    # Reserve PENDING intent before calling ledger-service to prevent concurrent double-debit
+    if idem_key and rt.payments_store is not None and not req.synthetic:
+        await asyncio.to_thread(
+            rt.payments_store.upsert_intent,
+            {
+                "idempotency_key": idem_key,
+                "tx_id": tx_id,
+                "trace_id": trace_id[:16],
+                "sender": req.sender,
+                "merchant": req.merchant,
+                "amount": req.amount,
+                "currency": req.currency.upper(),
+                "amount_bdt": req.amount,
+                "saga_state": "PENDING",
+                "status_code": 202,
+                "response_flags": "-",
+                "target_service": "ledger-service",
+                "error_message": "",
+            },
+        )
 
     # Fan-out real HTTP calls to kyc-service & fx-rates-service in parallel
     kyc_coro = rt.client.post(f"{SERVICE_URLS['kyc-service']}/kyc/verify", json={"sender": req.sender}, headers=hdrs)
