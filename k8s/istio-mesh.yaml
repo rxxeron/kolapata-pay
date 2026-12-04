@@ -1,0 +1,41 @@
+# Istio Service Mesh Traffic Policies for Kolapata Pay
+# Matches the exact DestinationRule / VirtualService objects monitored by CHA-BAGAN OPS AI.
+---
+apiVersion: networking.istio.io/v1beta1
+kind: DestinationRule
+metadata:
+  name: ledger-service
+  namespace: kolapata-pay
+spec:
+  host: ledger-service.kolapata-pay.svc.cluster.local
+  trafficPolicy:
+    connectionPool:
+      tcp:
+        maxConnections: 200
+      http:
+        http1MaxPendingRequests: 1024
+        maxRequestsPerConnection: 2
+    outlierDetection:
+      consecutive5xxErrors: 5
+      interval: 10s
+      baseEjectionTime: 30s
+      maxEjectionPercent: 50
+---
+apiVersion: networking.istio.io/v1beta1
+kind: VirtualService
+metadata:
+  name: ledger-routing
+  namespace: kolapata-pay
+spec:
+  hosts:
+    - ledger-service.kolapata-pay.svc.cluster.local
+  http:
+    - route:
+        - destination:
+            host: ledger-service.kolapata-pay.svc.cluster.local
+            port: { number: 9102 }
+          weight: 95
+        - destination:
+            host: ledger-canary.kolapata-pay.svc.cluster.local
+            port: { number: 9105 }
+          weight: 5

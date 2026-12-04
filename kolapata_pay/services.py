@@ -34,6 +34,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from kolapata_pay.db import LedgerStore
 from kolapata_pay.otlp import LiveOtlpEmitter, new_span_id, new_trace_id
 
 SERVICE_ROLE = os.environ.get("SERVICE_ROLE", "gateway-edge")
@@ -76,6 +77,9 @@ class ServiceRuntime:
             "fx-rates-service",
         }
         self.emitter = LiveOtlpEmitter()
+        self.db: Optional[LedgerStore] = (
+            LedgerStore() if role in {"gateway-edge", "ledger-service"} else None
+        )
         self.requests = 0
         self.errors = 0
         self.overflows = 0
@@ -397,6 +401,11 @@ async def ledger_transfer(request: Request) -> JSONResponse:
         amt = float(body.get("amount_bdt", 0.0))
         rt.accounts[sender] = round(rt.accounts.get(sender, 100000.0) - amt, 2)
         rt.accounts[merchant] = round(rt.accounts.get(merchant, 0.0) + amt, 2)
+        if rt.db is not None:
+            try:
+                await asyncio.to_thread(rt.db.apply_transfer, sender, merchant, amt)
+            except Exception:
+                pass
 
     elapsed = (time.perf_counter() - t0) * 1000.0
     rt.record(elapsed, False)
@@ -632,6 +641,13 @@ async def _gateway_forward_payment(req: PaymentRequest) -> Dict[str, Any]:
 
     if not req.synthetic or len(rt.recent_txs) < 12 or status_code >= 500:
         rt.recent_txs.appendleft(data)
+    # Persist all real user payments and any 5xx failure to PostgreSQL (Neon) / SQLite
+    if rt.db is not None and (not req.synthetic or status_code >= 500):
+        try:
+            data["synthetic"] = req.synthetic
+            await asyncio.to_thread(rt.db.record_transaction, data)
+        except Exception:
+            pass
     return data
 
 
@@ -672,6 +688,13 @@ async def gateway_mesh_state() -> Dict[str, Any]:
     sli = rt.current_sli_pct()
     pay_node = next((p for p in probes if p["service"] == "payments-api"), {})
     ledger_node = next((p for p in probes if p["service"] == "ledger-service"), {})
+    db_summary: Dict[str, Any] = {"provider": "in-memory", "persisted_transactions": 0, "accounts": [], "revisions": []}
+    if rt.db is not None:
+        try:
+            db_summary = await asyncio.to_thread(rt.db.get_summary, 20)
+        except Exception as exc:
+            db_summary["error"] = str(exc)
+
     return {
         "architecture": "distributed-8-microservices",
         "status": "HEALTHY" if sli >= 99.5 else "DEGRADED" if sli >= 95.0 else "CRITICAL_503_OUTAGE",
@@ -679,6 +702,7 @@ async def gateway_mesh_state() -> Dict[str, Any]:
         "canary_error_share_pct": rt.current_canary_error_pct(),
         "online_services": sum(1 for p in probes if p.get("online")),
         "total_services": len(probes),
+        "database": db_summary,
         "config": {
             "build_version": pay_node.get("build_version", rt.build_version),
             "git_revision": pay_node.get("git_revision", rt.git_revision),
@@ -705,6 +729,16 @@ async def gateway_chaos_pool() -> Dict[str, Any]:
         f"{SERVICE_URLS['payments-api']}/admin/config",
         json={"max_connections": 2, "build_version": "v2.14.1-bad-pool", "git_revision": "a41f9c2"},
     )
+    if rt.db is not None:
+        await asyncio.to_thread(
+            rt.db.record_revision,
+            revision="a41f9c2",
+            build_version="v2.14.1-bad-pool",
+            action="chaos_deploy",
+            message="hotfix: cap ledger maxConnections 200 -> 2",
+            max_connections=2,
+            latency_ms=18,
+        )
     return r.json()
 
 
@@ -750,6 +784,16 @@ async def gateway_rollback() -> Dict[str, Any]:
             json={"fail_rate": 0.0, "build_version": "v2.14.0-stable", "git_revision": "7c21e0b"},
         ),
     )
+    if rt.db is not None:
+        await asyncio.to_thread(
+            rt.db.record_revision,
+            revision="7c21e0b",
+            build_version="v2.14.0-stable",
+            action="rollback",
+            message="LIVE ROLLBACK: reverted to previous known-good build (maxConnections=200)",
+            max_connections=200,
+            latency_ms=18,
+        )
     return {"rolled_back": True, "build_version": "v2.14.0-stable", "git_revision": "7c21e0b"}
 
 
@@ -797,9 +841,9 @@ async def gateway_ui() -> str:
         <div id="kpi-pool" class="mt-1 font-mono text-[11px] text-stone-400">maxConnections: 200</div>
       </div>
       <div class="rounded-xl border border-white/10 bg-[#0d1512] p-4">
-        <div class="font-mono text-[10px] uppercase text-stone-400">Canary Fault Share</div>
-        <div id="kpi-canary" class="mt-1 text-3xl font-bold text-sky-300">0.00%</div>
-        <div id="kpi-otlp" class="mt-1 font-mono text-[11px] text-stone-400">OTLP → :4318</div>
+        <div class="font-mono text-[10px] uppercase text-stone-400">Ledger Database</div>
+        <div id="kpi-db" class="mt-1 font-mono text-lg font-bold text-sky-300">POSTGRESQL</div>
+        <div id="kpi-db-tx" class="mt-1 font-mono text-[11px] text-stone-400">0 persisted txs</div>
       </div>
     </div>
 
@@ -889,8 +933,9 @@ async def gateway_ui() -> str:
       document.getElementById('kpi-online').textContent = d.online_services + ' / ' + d.total_services;
       document.getElementById('kpi-build').textContent = d.config.build_version + ' (' + d.config.git_revision + ')';
       document.getElementById('kpi-pool').textContent = 'maxConnections: ' + d.config.ledger_max_connections + ' · ' + d.config.ledger_latency_ms + 'ms';
-      document.getElementById('kpi-canary').textContent = d.canary_error_share_pct.toFixed(2) + '%';
-      document.getElementById('kpi-otlp').textContent = (d.otlp.healthy ? 'OTLP LIVE · ' : 'RETRY · ') + d.otlp.flushes_sent + ' flushes';
+      const db = d.database || {};
+      document.getElementById('kpi-db').textContent = (db.provider || 'sqlite').toUpperCase();
+      document.getElementById('kpi-db-tx').textContent = (db.persisted_transactions || 0) + ' persisted txs · OTLP ' + d.otlp.flushes_sent;
 
       document.getElementById('services-grid').innerHTML = d.services.map(s => {
         const port = (s.url || '').split(':').pop();

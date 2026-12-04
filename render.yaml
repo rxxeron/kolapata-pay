@@ -1,4 +1,4 @@
-# 1-Click Free Cloud Deployment on Render.com (Blueprint)
+# 1-Click Free Cloud Deployment on Render.com (Blueprint) + Neon PostgreSQL
 services:
   - type: web
     name: kolapata-pay-mesh
@@ -6,5 +6,7 @@ services:
     plan: free
     healthCheckPath: /healthz
     envVars:
+      - key: DATABASE_URL
+        sync: false # Paste your free Neon PostgreSQL connection string here (postgresql://...?sslmode=require)
       - key: KOLAPATA_OTLP_ENDPOINT
         value: http://localhost:4318

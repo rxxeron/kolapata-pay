@@ -1,0 +1,245 @@
+# Kubernetes Deployments & ClusterIP Services for all 8 Kolapata Pay microservices.
+# Create secret first:
+#   kubectl -n kolapata-pay create secret generic kolapata-db --from-literal=DATABASE_URL="postgresql://...neon.tech/neondb?sslmode=require"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway-edge
+  namespace: kolapata-pay
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: gateway-edge }
+  template:
+    metadata:
+      labels: { app: gateway-edge, tier: edge }
+    spec:
+      containers:
+        - name: gateway-edge
+          image: ghcr.io/rxxeron/kolapata-pay:latest
+          command: ["uvicorn", "kolapata_pay.services:app", "--host", "0.0.0.0", "--port", "9100"]
+          ports: [{ containerPort: 9100 }]
+          env:
+            - { name: SERVICE_ROLE, value: gateway-edge }
+            - { name: PAYMENTS_API_URL, value: "http://payments-api.kolapata-pay.svc.cluster.local:9101" }
+            - { name: LEDGER_SERVICE_URL, value: "http://ledger-service.kolapata-pay.svc.cluster.local:9102" }
+            - { name: KYC_SERVICE_URL, value: "http://kyc-service.kolapata-pay.svc.cluster.local:9103" }
+            - { name: FX_RATES_SERVICE_URL, value: "http://fx-rates-service.kolapata-pay.svc.cluster.local:9104" }
+            - { name: LEDGER_CANARY_URL, value: "http://ledger-canary.kolapata-pay.svc.cluster.local:9105" }
+            - { name: FX_RATES_CACHE_URL, value: "http://fx-rates-cache.kolapata-pay.svc.cluster.local:9106" }
+            - { name: SETTLEMENT_SERVICE_URL, value: "http://settlement-service.kolapata-pay.svc.cluster.local:9107" }
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: kolapata-db, key: DATABASE_URL, optional: true } }
+          readinessProbe: { httpGet: { path: /healthz, port: 9100 }, initialDelaySeconds: 3, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /healthz, port: 9100 }, initialDelaySeconds: 10, periodSeconds: 10 }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: gateway-edge, namespace: kolapata-pay }
+spec:
+  type: LoadBalancer
+  selector: { app: gateway-edge }
+  ports: [{ name: http, port: 80, targetPort: 9100 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payments-api
+  namespace: kolapata-pay
+spec:
+  replicas: 6
+  selector:
+    matchLabels: { app: payments-api }
+  template:
+    metadata:
+      labels: { app: payments-api, tier: edge }
+    spec:
+      containers:
+        - name: payments-api
+          image: ghcr.io/rxxeron/kolapata-pay:latest
+          command: ["uvicorn", "kolapata_pay.services:app", "--host", "0.0.0.0", "--port", "9101"]
+          ports: [{ containerPort: 9101 }]
+          env:
+            - { name: SERVICE_ROLE, value: payments-api }
+            - { name: LEDGER_SERVICE_URL, value: "http://ledger-service.kolapata-pay.svc.cluster.local:9102" }
+            - { name: KYC_SERVICE_URL, value: "http://kyc-service.kolapata-pay.svc.cluster.local:9103" }
+            - { name: FX_RATES_SERVICE_URL, value: "http://fx-rates-service.kolapata-pay.svc.cluster.local:9104" }
+            - { name: LEDGER_CANARY_URL, value: "http://ledger-canary.kolapata-pay.svc.cluster.local:9105" }
+            - { name: SETTLEMENT_SERVICE_URL, value: "http://settlement-service.kolapata-pay.svc.cluster.local:9107" }
+          readinessProbe: { httpGet: { path: /healthz, port: 9101 }, initialDelaySeconds: 3, periodSeconds: 5 }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: payments-api, namespace: kolapata-pay }
+spec:
+  selector: { app: payments-api }
+  ports: [{ name: http, port: 9101, targetPort: 9101 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ledger-service
+  namespace: kolapata-pay
+spec:
+  replicas: 3
+  selector:
+    matchLabels: { app: ledger-service, version: stable }
+  template:
+    metadata:
+      labels: { app: ledger-service, version: stable, tier: edge }
+    spec:
+      containers:
+        - name: ledger-service
+          image: ghcr.io/rxxeron/kolapata-pay:latest
+          command: ["uvicorn", "kolapata_pay.services:app", "--host", "0.0.0.0", "--port", "9102"]
+          ports: [{ containerPort: 9102 }]
+          env:
+            - { name: SERVICE_ROLE, value: ledger-service }
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: kolapata-db, key: DATABASE_URL, optional: true } }
+          readinessProbe: { httpGet: { path: /healthz, port: 9102 }, initialDelaySeconds: 3, periodSeconds: 5 }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: ledger-service, namespace: kolapata-pay }
+spec:
+  selector: { app: ledger-service }
+  ports: [{ name: http, port: 9102, targetPort: 9102 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ledger-canary
+  namespace: kolapata-pay
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: ledger-canary, version: canary }
+  template:
+    metadata:
+      labels: { app: ledger-canary, version: canary, tier: canary }
+    spec:
+      containers:
+        - name: ledger-canary
+          image: ghcr.io/rxxeron/kolapata-pay:latest
+          command: ["uvicorn", "kolapata_pay.services:app", "--host", "0.0.0.0", "--port", "9105"]
+          ports: [{ containerPort: 9105 }]
+          env: [{ name: SERVICE_ROLE, value: ledger-canary }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: ledger-canary, namespace: kolapata-pay }
+spec:
+  selector: { app: ledger-canary }
+  ports: [{ name: http, port: 9105, targetPort: 9105 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kyc-service
+  namespace: kolapata-pay
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: kyc-service }
+  template:
+    metadata:
+      labels: { app: kyc-service, tier: edge }
+    spec:
+      containers:
+        - name: kyc-service
+          image: ghcr.io/rxxeron/kolapata-pay:latest
+          command: ["uvicorn", "kolapata_pay.services:app", "--host", "0.0.0.0", "--port", "9103"]
+          ports: [{ containerPort: 9103 }]
+          env: [{ name: SERVICE_ROLE, value: kyc-service }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: kyc-service, namespace: kolapata-pay }
+spec:
+  selector: { app: kyc-service }
+  ports: [{ name: http, port: 9103, targetPort: 9103 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fx-rates-service
+  namespace: kolapata-pay
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: fx-rates-service }
+  template:
+    metadata:
+      labels: { app: fx-rates-service, tier: edge }
+    spec:
+      containers:
+        - name: fx-rates-service
+          image: ghcr.io/rxxeron/kolapata-pay:latest
+          command: ["uvicorn", "kolapata_pay.services:app", "--host", "0.0.0.0", "--port", "9104"]
+          ports: [{ containerPort: 9104 }]
+          env:
+            - { name: SERVICE_ROLE, value: fx-rates-service }
+            - { name: FX_RATES_CACHE_URL, value: "http://fx-rates-cache.kolapata-pay.svc.cluster.local:9106" }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: fx-rates-service, namespace: kolapata-pay }
+spec:
+  selector: { app: fx-rates-service }
+  ports: [{ name: http, port: 9104, targetPort: 9104 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fx-rates-cache
+  namespace: kolapata-pay
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: fx-rates-cache }
+  template:
+    metadata:
+      labels: { app: fx-rates-cache, tier: off-edge }
+    spec:
+      containers:
+        - name: fx-rates-cache
+          image: ghcr.io/rxxeron/kolapata-pay:latest
+          command: ["uvicorn", "kolapata_pay.services:app", "--host", "0.0.0.0", "--port", "9106"]
+          ports: [{ containerPort: 9106 }]
+          env: [{ name: SERVICE_ROLE, value: fx-rates-cache }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: fx-rates-cache, namespace: kolapata-pay }
+spec:
+  selector: { app: fx-rates-cache }
+  ports: [{ name: http, port: 9106, targetPort: 9106 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: settlement-service
+  namespace: kolapata-pay
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: settlement-service }
+  template:
+    metadata:
+      labels: { app: settlement-service, tier: off-edge }
+    spec:
+      containers:
+        - name: settlement-service
+          image: ghcr.io/rxxeron/kolapata-pay:latest
+          command: ["uvicorn", "kolapata_pay.services:app", "--host", "0.0.0.0", "--port", "9107"]
+          ports: [{ containerPort: 9107 }]
+          env: [{ name: SERVICE_ROLE, value: settlement-service }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: settlement-service, namespace: kolapata-pay }
+spec:
+  selector: { app: settlement-service }
+  ports: [{ name: http, port: 9107, targetPort: 9107 }]
