@@ -6,6 +6,9 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   lint-and-test:
     name: Lint, Unit Tests & Container Check
@@ -19,8 +22,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt pytest ruff pyyaml
+          pip install --only-binary :all: -r requirements.txt pytest==8.3.4 ruff==0.8.4 pyyaml==6.0.2
 
       - name: Ruff lint
         run: ruff check kolapata_pay tests
@@ -30,4 +32,4 @@ jobs:
           python -c "import glob, yaml; [list(yaml.safe_load_all(open(f, encoding='utf-8'))) for f in glob.glob('k8s/*.yaml') + ['docker-compose.yml', 'render.yaml']]; print('All YAML manifests valid!')"
 
       - name: Run unit tests
-        run: pytest -q
+        run: python -m pytest -q
