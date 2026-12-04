@@ -36,6 +36,13 @@ from pydantic import BaseModel, Field
 
 from kolapata_pay.db import LedgerStore
 from kolapata_pay.otlp import LiveOtlpEmitter, new_span_id, new_trace_id
+from kolapata_pay.stores import (
+    FxCacheStore,
+    KycProfileStore,
+    LedgerJournalStore,
+    PaymentsIntentStore,
+    SettlementOutboxStore,
+)
 
 SERVICE_ROLE = os.environ.get("SERVICE_ROLE", "gateway-edge")
 SERVICE_URLS: Dict[str, str] = {
@@ -77,9 +84,24 @@ class ServiceRuntime:
             "fx-rates-service",
         }
         self.emitter = LiveOtlpEmitter()
-        self.db: Optional[LedgerStore] = (
-            LedgerStore() if role in {"gateway-edge", "ledger-service"} else None
+        # Database-per-Service: each microservice initializes ONLY its own domain store
+        self.db: Optional[LedgerStore] = LedgerStore() if role == "gateway-edge" else None
+        self.payments_store: Optional[PaymentsIntentStore] = (
+            PaymentsIntentStore() if role == "payments-api" else None
         )
+        self.ledger_store: Optional[LedgerJournalStore] = (
+            LedgerJournalStore() if role == "ledger-service" else None
+        )
+        self.kyc_store: Optional[KycProfileStore] = (
+            KycProfileStore() if role == "kyc-service" else None
+        )
+        self.fx_cache_store: Optional[FxCacheStore] = (
+            FxCacheStore() if role == "fx-rates-cache" else None
+        )
+        self.settlement_store: Optional[SettlementOutboxStore] = (
+            SettlementOutboxStore() if role == "settlement-service" else None
+        )
+        self._settlement_worker: Optional[asyncio.Task[None]] = None
         self.requests = 0
         self.errors = 0
         self.overflows = 0
@@ -157,13 +179,26 @@ class ServiceRuntime:
         self.client = httpx.AsyncClient(timeout=4.0)
         if self.role == "gateway-edge":
             self._traffic_task = asyncio.create_task(self._gateway_traffic_loop())
+        if self.role == "settlement-service" and self.settlement_store is not None:
+            self._settlement_worker = asyncio.create_task(self._settlement_drain_loop())
 
     async def stop(self) -> None:
         if self._traffic_task and not self._traffic_task.done():
             self._traffic_task.cancel()
+        if self._settlement_worker and not self._settlement_worker.done():
+            self._settlement_worker.cancel()
         if self.client:
             await self.client.aclose()
         self.emitter.stop()
+
+    async def _settlement_drain_loop(self) -> None:
+        while True:
+            await asyncio.sleep(3.0)
+            if self.settlement_store is not None:
+                try:
+                    await asyncio.to_thread(self.settlement_store.drain_queued, 25)
+                except Exception:
+                    pass
 
     async def _gateway_traffic_loop(self) -> None:
         senders = ["rahim.udd@kolapata.pay", "farhana.k@kolapata.pay", "tanvir.h@kolapata.pay"]
@@ -222,10 +257,24 @@ def _trace_headers(request: Request) -> tuple[str, str]:
 
 @app.get("/healthz")
 async def healthz() -> Dict[str, Any]:
+    store_provider = "stateless"
+    if rt.payments_store is not None:
+        store_provider = f"payments:{rt.payments_store.provider}"
+    elif rt.ledger_store is not None:
+        store_provider = f"ledger:{rt.ledger_store.provider}"
+    elif rt.kyc_store is not None:
+        store_provider = f"kyc:{rt.kyc_store.provider}"
+    elif rt.fx_cache_store is not None:
+        store_provider = f"cache:{rt.fx_cache_store.provider}"
+    elif rt.settlement_store is not None:
+        store_provider = f"outbox:{rt.settlement_store.provider}"
+    elif rt.db is not None:
+        store_provider = f"edge-audit:{rt.db.provider}"
     return {
         "service": rt.role,
         "pid": rt.pid,
         "status": "ok",
+        "store": store_provider,
         "build_version": rt.build_version,
         "git_revision": rt.git_revision,
         "edge_path": rt.edge_path,
@@ -268,6 +317,23 @@ async def kyc_verify(request: Request) -> JSONResponse:
     span_id = new_span_id()
     t0_ns = time.time_ns()
     t0 = time.perf_counter()
+    body = await request.json()
+    sender = str(body.get("sender", ""))
+    profile: Dict[str, Any] = {"verified": True, "risk_score": 0.04, "tier": "TIER_2_FULL", "aml_status": "CLEAR"}
+    if rt.kyc_store is not None and sender:
+        cache = getattr(rt, "_kyc_cache", None)
+        if cache is None:
+            cache = {}
+            setattr(rt, "_kyc_cache", cache)
+        cached = cache.get(sender)
+        if cached and cached[1] > time.time():
+            profile = cached[0]
+        else:
+            try:
+                profile = await asyncio.to_thread(rt.kyc_store.verify_account, sender)
+                cache[sender] = (profile, time.time() + 30.0)
+            except Exception:
+                pass
     ms = max(3.0, random.gauss(rt.latency_ms, 2.0))
     await asyncio.sleep(ms / 1000.0)
     elapsed = (time.perf_counter() - t0) * 1000.0
@@ -282,7 +348,7 @@ async def kyc_verify(request: Request) -> JSONResponse:
         end_ns=time.time_ns(),
         status_code=200,
     )
-    return JSONResponse({"verified": True, "risk_score": 0.04, "service": rt.role, "pid": rt.pid})
+    return JSONResponse({**profile, "service": rt.role, "pid": rt.pid})
 
 
 # ---------------------------------------------------------------------------
@@ -294,14 +360,19 @@ async def fx_cache_get(currency: str, request: Request) -> JSONResponse:
     span_id = new_span_id()
     t0_ns = time.time_ns()
     t0 = time.perf_counter()
-    await asyncio.sleep(0.003)
-    miss = random.random() < max(0.05, rt.fail_rate)
+    cur = currency.upper()
+    cached = rt.fx_cache_store.get_rate(cur) if rt.fx_cache_store is not None else None
+    forced_miss = rt.fail_rate > 0 and (secrets.randbelow(1000) / 1000.0) < rt.fail_rate
+    miss = cached is None or forced_miss
+    if miss and not forced_miss and cur in FX_RATES_TO_BDT and rt.fx_cache_store is not None:
+        # Warm cache on first lookup so subsequent reads hit Redis/TTL
+        rt.fx_cache_store.set_rate(cur, FX_RATES_TO_BDT[cur])
     status = 404 if miss else 200
     elapsed = (time.perf_counter() - t0) * 1000.0
     rt.record(elapsed, miss)
     rt.emitter.emit_span(
         service=rt.role,
-        name=f"GET /cache/{currency}",
+        name=f"GET /cache/{cur}",
         trace_id=trace_id,
         span_id=span_id,
         parent_span_id=parent_span,
@@ -310,8 +381,8 @@ async def fx_cache_get(currency: str, request: Request) -> JSONResponse:
         status_code=status,
     )
     if miss:
-        return JSONResponse(status_code=404, content={"hit": False, "currency": currency})
-    return JSONResponse({"hit": True, "currency": currency, "rate": FX_RATES_TO_BDT.get(currency.upper(), 1.0)})
+        return JSONResponse(status_code=404, content={"hit": False, "currency": cur})
+    return JSONResponse({"hit": True, "currency": cur, "rate": cached})
 
 
 # ---------------------------------------------------------------------------
@@ -366,7 +437,7 @@ async def ledger_transfer(request: Request) -> JSONResponse:
     body = await request.json()
 
     # Canary or fault failure injection
-    if rt.fail_rate > 0 and random.random() < rt.fail_rate:
+    if rt.fail_rate > 0 and (secrets.randbelow(1000) / 1000.0) < rt.fail_rate:
         await asyncio.sleep(0.012)
         elapsed = (time.perf_counter() - t0) * 1000.0
         rt.record(elapsed, True)
@@ -396,16 +467,22 @@ async def ledger_transfer(request: Request) -> JSONResponse:
     hold_ms = max(6.0, random.gauss(rt.latency_ms, 4.0))
     await asyncio.sleep(hold_ms / 1000.0)
     if not body.get("synthetic", False):
+        tx_id = str(body.get("tx_id") or f"KLP-{secrets.token_hex(4).upper()}")
         sender = str(body.get("sender", ""))
         merchant = str(body.get("merchant", ""))
         amt = float(body.get("amount_bdt", 0.0))
         rt.accounts[sender] = round(rt.accounts.get(sender, 100000.0) - amt, 2)
         rt.accounts[merchant] = round(rt.accounts.get(merchant, 0.0) + amt, 2)
-        if rt.db is not None:
+        if rt.ledger_store is not None:
             try:
-                await asyncio.to_thread(rt.db.apply_transfer, sender, merchant, amt)
-            except Exception:
-                pass
+                await asyncio.to_thread(rt.ledger_store.apply_double_entry_transfer, tx_id, sender, merchant, amt)
+            except Exception as exc:
+                elapsed = (time.perf_counter() - t0) * 1000.0
+                rt.record(elapsed, True)
+                return JSONResponse(
+                    status_code=503,
+                    content={"committed": False, "error": f"ledger_persistence_failed: {exc}", "service": rt.role},
+                )
 
     elapsed = (time.perf_counter() - t0) * 1000.0
     rt.record(elapsed, False)
@@ -431,6 +508,23 @@ async def settlement_enqueue(request: Request) -> JSONResponse:
     span_id = new_span_id()
     t0_ns = time.time_ns()
     t0 = time.perf_counter()
+    body = await request.json()
+    settlement_id = f"STL-{secrets.token_hex(4).upper()}"
+    if rt.settlement_store is not None and not body.get("synthetic", False):
+        try:
+            settlement_id = await asyncio.to_thread(
+                rt.settlement_store.enqueue,
+                str(body.get("tx_id", "")),
+                str(body.get("merchant", "")),
+                float(body.get("amount_bdt", 0.0)),
+            )
+        except Exception as exc:
+            elapsed = (time.perf_counter() - t0) * 1000.0
+            rt.record(elapsed, True)
+            return JSONResponse(
+                status_code=503,
+                content={"queued": False, "error": f"settlement_enqueue_failed: {exc}", "service": rt.role},
+            )
     await asyncio.sleep(0.005)
     elapsed = (time.perf_counter() - t0) * 1000.0
     rt.record(elapsed, False)
@@ -444,7 +538,7 @@ async def settlement_enqueue(request: Request) -> JSONResponse:
         end_ns=time.time_ns(),
         status_code=200,
     )
-    return JSONResponse({"queued": True, "service": rt.role, "pid": rt.pid})
+    return JSONResponse({"queued": True, "settlement_id": settlement_id, "service": rt.role, "pid": rt.pid})
 
 
 # ---------------------------------------------------------------------------
@@ -458,6 +552,62 @@ async def payments_api_pay(req: PaymentRequest, request: Request) -> JSONRespons
     t0 = time.perf_counter()
     hdrs = {"x-trace-id": trace_id, "x-parent-span-id": span_id}
     assert rt.client is not None
+
+    idem_key = (request.headers.get("x-idempotency-key") or "").strip()
+    if idem_key and rt.payments_store is not None and not req.synthetic:
+        existing = await asyncio.to_thread(rt.payments_store.get_by_idempotency_key, idem_key)
+        if existing is not None:
+            if (
+                existing["sender"] != req.sender
+                or existing["merchant"] != req.merchant
+                or existing["currency"] != req.currency.upper()
+                or abs(float(existing["amount"]) - float(req.amount)) > 1e-6
+            ):
+                return JSONResponse(
+                    status_code=409,
+                    content={"error": "idempotency_key_payload_mismatch", "idempotency_key": idem_key},
+                )
+            return JSONResponse(
+                status_code=int(existing["status_code"]),
+                content={
+                    "tx_id": existing["tx_id"],
+                    "trace_id": existing["trace_id"],
+                    "sender": existing["sender"],
+                    "merchant": existing["merchant"],
+                    "amount": existing["amount"],
+                    "currency": existing["currency"],
+                    "amount_bdt": existing["amount_bdt"],
+                    "status_code": int(existing["status_code"]),
+                    "response_flags": existing["response_flags"],
+                    "target": existing["target_service"],
+                    "idempotent_replay": True,
+                    "saga_state": existing["saga_state"],
+                    "error": existing["error_message"],
+                    "payments_pid": rt.pid,
+                },
+            )
+
+    tx_id = f"KLP-{secrets.token_hex(4).upper()}"
+    # Reserve PENDING intent before calling ledger-service to prevent concurrent double-debit
+    if idem_key and rt.payments_store is not None and not req.synthetic:
+        await asyncio.to_thread(
+            rt.payments_store.upsert_intent,
+            {
+                "idempotency_key": idem_key,
+                "tx_id": tx_id,
+                "trace_id": trace_id[:16],
+                "sender": req.sender,
+                "merchant": req.merchant,
+                "amount": req.amount,
+                "currency": req.currency.upper(),
+                "amount_bdt": req.amount,
+                "saga_state": "PENDING",
+                "status_code": 202,
+                "response_flags": "-",
+                "target_service": "ledger-service",
+                "error_message": "",
+            },
+        )
 
     # Fan-out real HTTP calls to kyc-service & fx-rates-service in parallel
     kyc_coro = rt.client.post(f"{SERVICE_URLS['kyc-service']}/kyc/verify", json={"sender": req.sender}, headers=hdrs)
@@ -519,7 +669,13 @@ async def payments_api_pay(req: PaymentRequest, request: Request) -> JSONRespons
                     await asyncio.sleep(0.18)
                 lr = await rt.client.post(
                     f"{SERVICE_URLS['ledger-service']}/ledger/transfer",
-                    json={"sender": req.sender, "merchant": req.merchant, "amount_bdt": amount_bdt, "synthetic": req.synthetic},
+                    json={
+                        "tx_id": tx_id,
+                        "sender": req.sender,
+                        "merchant": req.merchant,
+                        "amount_bdt": amount_bdt,
+                        "synthetic": req.synthetic,
+                    },
                     headers=hdrs,
                 )
                 status_code = lr.status_code
@@ -543,14 +699,38 @@ async def payments_api_pay(req: PaymentRequest, request: Request) -> JSONRespons
                     rt.active_conns = max(0, rt.active_conns - 1)
 
     if status_code == 200:
-        # Fire-and-forget async settlement call over HTTP
+        # Fire-and-forget async settlement call over HTTP (off critical checkout path)
         asyncio.create_task(
             rt.client.post(
                 f"{SERVICE_URLS['settlement-service']}/settlement/enqueue",
-                json={"amount_bdt": amount_bdt},
+                json={"tx_id": tx_id, "merchant": req.merchant, "amount_bdt": amount_bdt, "synthetic": req.synthetic},
                 headers=hdrs,
             )
         )
+
+    saga_state = "COMMITTED" if status_code == 200 else "FAILED"
+    if rt.payments_store is not None and not req.synthetic:
+        try:
+            await asyncio.to_thread(
+                rt.payments_store.upsert_intent,
+                {
+                    "idempotency_key": idem_key or tx_id,
+                    "tx_id": tx_id,
+                    "trace_id": trace_id[:16],
+                    "sender": req.sender,
+                    "merchant": req.merchant,
+                    "amount": req.amount,
+                    "currency": req.currency.upper(),
+                    "amount_bdt": amount_bdt,
+                    "saga_state": saga_state,
+                    "status_code": status_code,
+                    "response_flags": response_flags,
+                    "target_service": target_svc,
+                    "error_message": error_reason,
+                },
+            )
+        except Exception:
+            pass
 
     elapsed = (time.perf_counter() - t0) * 1000.0
     rt.record(elapsed, status_code >= 500, is_overflow=(response_flags == "UO"))
@@ -568,7 +748,7 @@ async def payments_api_pay(req: PaymentRequest, request: Request) -> JSONRespons
     return JSONResponse(
         status_code=status_code,
         content={
-            "tx_id": f"KLP-{secrets.token_hex(4).upper()}",
+            "tx_id": tx_id,
             "trace_id": trace_id[:16],
             "sender": req.sender,
             "merchant": req.merchant,
@@ -579,6 +759,7 @@ async def payments_api_pay(req: PaymentRequest, request: Request) -> JSONRespons
             "response_flags": response_flags,
             "target": target_svc,
             "is_canary": is_canary,
+            "saga_state": saga_state,
             "latency_ms": round(elapsed, 1),
             "error": error_reason,
             "timestamp": datetime.now(timezone.utc).isoformat(),
