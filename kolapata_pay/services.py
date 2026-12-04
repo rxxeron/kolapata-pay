@@ -34,6 +34,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from kolapata_pay import gitops_deploy
+from kolapata_pay.traffic_model import TrafficModel
 from kolapata_pay.db import LedgerStore
 from kolapata_pay.otlp import LiveOtlpEmitter, new_span_id, new_trace_id
 from kolapata_pay.stores import (
@@ -135,8 +137,25 @@ class ServiceRuntime:
         self.client: Optional[httpx.AsyncClient] = None
         self._traffic_task: Optional[asyncio.Task[None]] = None
 
-    def record(self, latency_ms: float, is_error: bool, is_overflow: bool = False) -> None:
+    def record(
+        self,
+        latency_ms: float,
+        is_error: bool,
+        is_overflow: bool = False,
+        status_code: Optional[int] = None,
+    ) -> None:
         self.requests += 1
+        # Standard Istio telemetry, as the destination sidecar would report it.
+        code = status_code if status_code is not None else (503 if is_error else 200)
+        self.emitter.inc_counter(
+            "istio_requests_total",
+            {
+                "reporter": "destination",
+                "destination_service": self.role,
+                "response_code": str(code),
+                "response_flags": "-",
+            },
+        )
         self.last_latency_ms = round(latency_ms, 2)
         if is_error:
             self.errors += 1
@@ -201,32 +220,28 @@ class ServiceRuntime:
                     pass
 
     async def _gateway_traffic_loop(self) -> None:
-        senders = ["rahim.udd@kolapata.pay", "farhana.k@kolapata.pay", "tanvir.h@kolapata.pay"]
-        merchants = ["sylhet-tea-mart", "dhaka-metro-rail", "chattogram-port-pay"]
-        currencies = ["BDT", "BDT", "BDT", "USD", "EUR"]
+        """Synthetic customers paying merchants, shaped like a real Dhaka payments day (see traffic_model)."""
         await asyncio.sleep(1.5)
         while True:
             if not self.traffic_enabled or self.client is None:
                 await asyncio.sleep(0.5)
                 continue
-            rps = max(1, min(24, self.traffic_rps))
-            wave = min(5, rps)
-            tasks = [
-                _gateway_forward_payment(
-                    PaymentRequest(
-                        sender=random.choice(senders),
-                        merchant=random.choice(merchants),
-                        amount=round(random.uniform(150, 4500), 2),
-                        currency=random.choice(currencies),
-                        synthetic=True,
+            rps = traffic_model.rate(float(self.traffic_rps))
+            self.current_rps = round(rps, 2)
+            wave = max(1, min(5, int(round(rps))))
+            tasks = []
+            for _ in range(wave):
+                sender, merchant, amount, currency = traffic_model.payment()
+                tasks.append(
+                    _gateway_forward_payment(
+                        PaymentRequest(sender=sender, merchant=merchant, amount=amount, currency=currency, synthetic=True)
                     )
                 )
-                for _ in range(wave)
-            ]
             await asyncio.gather(*tasks, return_exceptions=True)
-            await asyncio.sleep(max(0.3, wave / float(rps)))
+            await asyncio.sleep(max(0.2, wave / rps))
 
 
+traffic_model = TrafficModel()
 rt = ServiceRuntime(SERVICE_ROLE)
 
 
@@ -283,6 +298,7 @@ async def healthz() -> Dict[str, Any]:
         "overflows": rt.overflows,
         "last_latency_ms": rt.last_latency_ms,
         "max_connections": rt.max_connections,
+        "canary_weight_pct": rt.canary_weight_pct,
         "latency_ms": rt.latency_ms,
         "fail_rate": rt.fail_rate,
         "otlp_flushes": rt.emitter.flushes_sent,
@@ -369,7 +385,7 @@ async def fx_cache_get(currency: str, request: Request) -> JSONResponse:
         rt.fx_cache_store.set_rate(cur, FX_RATES_TO_BDT[cur])
     status = 404 if miss else 200
     elapsed = (time.perf_counter() - t0) * 1000.0
-    rt.record(elapsed, miss)
+    rt.record(elapsed, miss, status_code=status)
     rt.emitter.emit_span(
         service=rt.role,
         name=f"GET /cache/{cur}",
@@ -733,7 +749,22 @@ async def payments_api_pay(req: PaymentRequest, request: Request) -> JSONRespons
             pass
 
     elapsed = (time.perf_counter() - t0) * 1000.0
-    rt.record(elapsed, status_code >= 500, is_overflow=(response_flags == "UO"))
+    # Standard Istio/Envoy telemetry, as payments-api's client-side sidecar would report it.
+    rt.emitter.inc_counter(
+        "istio_requests_total",
+        {
+            "reporter": "source",
+            "source_workload": "payments-api",
+            "destination_service": target_svc,
+            "response_code": str(status_code),
+            "response_flags": response_flags or "-",
+        },
+    )
+    if response_flags == "UO":
+        cluster = f"outbound|8080||{target_svc}.kolapata-pay.svc.cluster.local"
+        for envoy_metric in ("envoy_cluster_upstream_cx_overflow", "envoy_cluster_upstream_rq_pending_overflow"):
+            rt.emitter.inc_counter(envoy_metric, {"cluster": cluster, "workload": "payments-api"})
+    rt.record(elapsed, status_code >= 500, is_overflow=(response_flags == "UO"), status_code=status_code)
     rt.emitter.emit_span(
         service="payments-api",
         name="POST /pay",
@@ -893,6 +924,7 @@ async def gateway_mesh_state() -> Dict[str, Any]:
             "build_version": pay_node.get("build_version", rt.build_version),
             "git_revision": pay_node.get("git_revision", rt.git_revision),
             "ledger_max_connections": pay_node.get("max_connections", 200),
+            "traffic": {**traffic_model.describe(), "current_rps": getattr(rt, "current_rps", None), "base_rps": rt.traffic_rps},
             "ledger_latency_ms": ledger_node.get("latency_ms", 18),
             "traffic_enabled": rt.traffic_enabled,
             "traffic_rps": rt.traffic_rps,
@@ -907,9 +939,20 @@ async def gateway_mesh_state() -> Dict[str, Any]:
     }
 
 
+@app.get("/mesh/deploy/status")
+async def gateway_deploy_status() -> Dict[str, Any]:
+    return gitops_deploy.STATE.snapshot() if gitops_deploy.enabled() else {"mode": "direct", "steps": []}
+
+
 @app.post("/mesh/chaos/connection-pool")
 async def gateway_chaos_pool() -> Dict[str, Any]:
     assert rt.client is not None
+    if gitops_deploy.enabled():
+        # Real bad deploy: PR -> required checks -> merge; the GitOps controller syncs it.
+        if not gitops_deploy.STATE.active:
+            rt.traffic_rps = 12
+            asyncio.create_task(gitops_deploy.run_bad_deploy(2))
+        return gitops_deploy.STATE.snapshot()
     rt.traffic_rps = 12
     r = await rt.client.post(
         f"{SERVICE_URLS['payments-api']}/admin/config",
@@ -1090,6 +1133,7 @@ async def gateway_ui() -> str:
               ↩ Rollback to Previous Build
             </button>
           </div>
+          <div id="deploy-status" hidden class="mt-3 rounded-lg border border-sky-400/30 bg-sky-400/10 p-3 font-mono text-[11px] leading-relaxed text-sky-100"></div>
         </div>
       </section>
 
@@ -1170,8 +1214,29 @@ async def gateway_ui() -> str:
       refresh();
     }
 
+    let deployTimer = null;
+    async function pollDeploy() {
+      const box = document.getElementById('deploy-status');
+      try {
+        const s = await (await fetch('/mesh/deploy/status')).json();
+        if (s.mode !== 'gitops') return;
+        box.hidden = false;
+        const link = s.pr_url ? ` <a class="underline text-sky-300" href="${s.pr_url}" target="_blank" rel="noopener">PR #${s.pr_number}</a>` : '';
+        const lines = (s.steps || []).map(x => `<div>${x.at.slice(11,19)} UTC · ${x.text}</div>`).join('');
+        const head = s.error ? 'Bad deploy failed' : s.merged ? 'Bad deploy merged' : s.active ? 'Bad deploy in progress…' : 'Bad deploy';
+        box.innerHTML = `<div class="font-bold">${head}${link}</div>${lines}`;
+        if (!s.active && deployTimer) { clearInterval(deployTimer); deployTimer = null; }
+      } catch (e) { /* gateway restarting */ }
+    }
     async function callChaos(url) {
-      await fetch(url, { method: 'POST' });
+      const r = await fetch(url, { method: 'POST' });
+      try {
+        const body = await r.json();
+        if (body && body.mode === 'gitops') {
+          await pollDeploy();
+          if (!deployTimer) deployTimer = setInterval(pollDeploy, 3000);
+        }
+      } catch (e) { /* non-JSON response */ }
       refresh();
     }
 
