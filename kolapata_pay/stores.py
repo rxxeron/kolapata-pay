@@ -455,11 +455,28 @@ class KycProfileStore(_BaseSqlStore):
 
 
 # ---------------------------------------------------------------------------
-# 4. FX-RATES-CACHE STORE: Redis (Upstash / Local) + In-Memory TTL Fallback
+# 4. FX-RATES-CACHE STORE: Upstash REST / Redis TCP + In-Memory TTL Fallback
 # ---------------------------------------------------------------------------
 class FxCacheStore:
-    def __init__(self, redis_url: Optional[str] = None, ttl_seconds: int = 30) -> None:
+    def __init__(
+        self,
+        redis_url: Optional[str] = None,
+        rest_url: Optional[str] = None,
+        rest_token: Optional[str] = None,
+        ttl_seconds: int = 30,
+    ) -> None:
+        import json as _json
+        import urllib.request as _urlreq
+
+        self._json = _json
+        self._urlreq = _urlreq
         url = (redis_url if redis_url is not None else os.environ.get("FX_REDIS_URL", "")).strip()
+        self._rest_url = (
+            rest_url if rest_url is not None else os.environ.get("UPSTASH_REDIS_REST_URL", "")
+        ).strip().rstrip("/")
+        self._rest_token = (
+            rest_token if rest_token is not None else os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
+        ).strip()
         self.ttl_seconds = ttl_seconds
         self._mem: Dict[str, tuple[float, float]] = {}
         self._lock = threading.Lock()
@@ -467,7 +484,10 @@ class FxCacheStore:
         self.misses = 0
         self._redis = None
         self.provider = "memory-ttl"
-        if url and redis_lib is not None:
+
+        if self._rest_url and self._rest_token:
+            self.provider = "upstash-redis-rest"
+        elif url and redis_lib is not None:
             try:
                 client = redis_lib.from_url(url, decode_responses=True, socket_connect_timeout=2)
                 client.ping()
@@ -476,8 +496,31 @@ class FxCacheStore:
             except Exception:
                 self._redis = None
 
+    def _upstash_cmd(self, cmd: List[Any]) -> Any:
+        req = self._urlreq.Request(
+            self._rest_url,
+            data=self._json.dumps(cmd).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {self._rest_token}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with self._urlreq.urlopen(req, timeout=3) as resp:
+            return self._json.loads(resp.read().decode("utf-8")).get("result")
+
     def get_rate(self, currency: str) -> Optional[float]:
         key = f"kolapata:fx:{currency.upper()}"
+        if self.provider == "upstash-redis-rest":
+            try:
+                val = self._upstash_cmd(["GET", key])
+                if val is not None:
+                    self.hits += 1
+                    return float(val)
+                self.misses += 1
+                return None
+            except Exception:
+                pass
         if self._redis is not None:
             try:
                 val = self._redis.get(key)
@@ -498,6 +541,12 @@ class FxCacheStore:
 
     def set_rate(self, currency: str, rate: float) -> None:
         key = f"kolapata:fx:{currency.upper()}"
+        if self.provider == "upstash-redis-rest":
+            try:
+                self._upstash_cmd(["SET", key, str(rate), "EX", self.ttl_seconds])
+                return
+            except Exception:
+                pass
         if self._redis is not None:
             try:
                 self._redis.setex(key, self.ttl_seconds, str(rate))
