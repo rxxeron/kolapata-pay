@@ -16,7 +16,7 @@ spec:
         http1MaxPendingRequests: 1024
         maxRequestsPerConnection: 2
     outlierDetection:
-      consecutive5xxErrors: 5
+      consecutive5xxErrors: 1
       interval: 10s
       baseEjectionTime: 30s
       maxEjectionPercent: 50
