@@ -25,6 +25,8 @@ apiVersion: networking.istio.io/v1beta1
 kind: VirtualService
 metadata:
   name: ledger-routing
+  labels:
+    canary-build: v2.15.0-rc1
   namespace: kolapata-pay
 spec:
   hosts:
@@ -34,8 +36,8 @@ spec:
         - destination:
             host: ledger-service.kolapata-pay.svc.cluster.local
             port: { number: 9102 }
-          weight: 95
+          weight: 60
         - destination:
             host: ledger-canary.kolapata-pay.svc.cluster.local
             port: { number: 9105 }
-          weight: 5
+          weight: 40
